@@ -1,0 +1,91 @@
+{
+  "minecraft:recipes/decorations/crafting_table": {
+    "criteria": {
+      "unlock_right_away": "2026-05-16 22:11:31 +0800"
+    },
+    "done": true
+  },
+  "minecraft:adventure/adventuring_time": {
+    "criteria": {
+      "minecraft:sunflower_plains": "2026-05-16 22:16:49 +0800",
+      "minecraft:plains": "2026-05-16 22:11:32 +0800"
+    },
+    "done": false
+  },
+  "minecraft:adventure/root": {
+    "criteria": {
+      "killed_by_something": "2026-05-16 22:11:44 +0800"
+    },
+    "done": true
+  },
+  "create:root": {
+    "criteria": {
+      "0": "2026-05-16 22:15:31 +0800"
+    },
+    "done": true
+  },
+  "minecraft:adventure/kill_all_mobs": {
+    "criteria": {
+      "minecraft:pillager": "2026-05-16 22:16:41 +0800"
+    },
+    "done": false
+  },
+  "minecraft:adventure/kill_a_mob": {
+    "criteria": {
+      "minecraft:pillager": "2026-05-16 22:16:41 +0800"
+    },
+    "done": true
+  },
+  "vs_eureka:recipes/balloon_color": {
+    "criteria": {
+      "has_red_balloon": "2026-05-25 14:39:39 +0800",
+      "has_black_balloon": "2026-05-25 14:39:39 +0800",
+      "has_lime_balloon": "2026-05-25 14:39:39 +0800",
+      "has_cyan_balloon": "2026-05-25 14:39:39 +0800",
+      "has_light_blue_balloon": "2026-05-25 14:39:39 +0800",
+      "has_gray_balloon": "2026-05-25 14:39:39 +0800",
+      "has_pink_balloon": "2026-05-25 14:39:39 +0800",
+      "has_light_gray_balloon": "2026-05-25 14:39:39 +0800",
+      "has_white_balloon": "2026-05-25 14:39:39 +0800",
+      "has_blue_balloon": "2026-05-25 14:39:39 +0800",
+      "has_yellow_balloon": "2026-05-25 14:39:39 +0800",
+      "has_purple_balloon": "2026-05-25 14:39:39 +0800",
+      "has_orange_balloon": "2026-05-25 14:39:39 +0800",
+      "has_brown_balloon": "2026-05-25 14:39:39 +0800",
+      "has_green_balloon": "2026-05-25 14:39:39 +0800",
+      "has_magenta_balloon": "2026-05-25 14:39:39 +0800"
+    },
+    "done": true
+  },
+  "farmersdelight:main/root": {
+    "criteria": {
+      "seeds": "2026-05-25 14:39:39 +0800"
+    },
+    "done": true
+  },
+  "vs_eureka:recipes/balloon_leather": {
+    "criteria": {
+      "has_leather": "2026-05-25 14:39:39 +0800"
+    },
+    "done": true
+  },
+  "vs_eureka:recipes/ship_helm": {
+    "criteria": {
+      "has_gold": "2026-05-25 14:39:39 +0800"
+    },
+    "done": true
+  },
+  "vs_eureka:recipes/balloon_paper": {
+    "criteria": {
+      "has_paper": "2026-05-25 14:39:39 +0800"
+    },
+    "done": true
+  },
+  "vs_eureka:recipes/balloon_membrane": {
+    "criteria": {
+      "has_membrane": "2026-05-25 14:39:39 +0800"
+    },
+    "done": true
+  },
+  "DataVersion": 3465
+}

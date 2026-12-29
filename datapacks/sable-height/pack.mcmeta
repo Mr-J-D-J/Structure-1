@@ -1,0 +1,6 @@
+{
+  "pack": {
+    "pack_format": 34,
+    "description": "Sable 气压曲线：把零气压高度抬到 Y=1000（主世界），下界/末地按其原 buildHeight；用最少控制点（4 个）减少贝塞尔插值计算开销"
+  }
+}

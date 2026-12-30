@@ -17,10 +17,13 @@ name: SaveSync Archive
 #    validated before use; no input is ever eval'ed or interpolated into a script.
 #  * The workflow only reads target_sha/source_ref and writes a release+tag;
 #    it never pushes a branch and never touches main or any other ref.
-#  * Draft-first: the release stays a draft (invisible to the archive worker)
-#    until every asset is uploaded and verified; only then it is published.
-#    On any failure/interruption the half-created release and tag are removed
-#    best-effort and the run exits non-zero.
+#  * Tag + draft-first: the tag ref is created at target_sha, a DRAFT release is
+#    created through the REST API (id captured from the create response; no
+#    lookup by tag, no "untagged-..." draft pitfalls), every asset is uploaded
+#    by release id and verified, and only then is the draft published. The
+#    archive worker only accepts a published release. On any failure or
+#    interruption the half-created release and tag are removed best-effort and
+#    the run exits non-zero.
 
 run-name: SaveSync Archive ${{ inputs.tag_name }}
 
@@ -250,8 +253,9 @@ jobs:
           ' "$TAG_NAME" 2>/dev/null || true
           }
 
-          # 1) Delete every release (draft or published) carrying this tag.
-          for rid in $(list_release_ids); do
+          # 1) Delete every release (draft or published) carrying this tag, plus the release id we created (if known).
+          rids="$(list_release_ids) ${RELEASE_ID:-}"
+          for rid in $(printf '%s\n' $rids | grep -E '^[0-9]+$' | sort -u); do
             echo "cleanup: deleting release id=$rid"
             gh api --method DELETE "repos/$REPO/releases/$rid" >/dev/null 2>&1 || echo "::warning::failed to delete release id=$rid"
           done
@@ -359,6 +363,46 @@ jobs:
               out["asset_count"], out["total_bytes"], out["digest_present_on_all"]))
           VERIFY_EOF
           chmod +x "$RUNNER_TEMP/savesync-verify-assets.py"
+
+          cat > "$RUNNER_TEMP/savesync-upload-asset.py" <<'UPLOAD_EOF'
+          #!/usr/bin/env python3
+          """Stream one release asset to the GitHub uploads API (by release id; token stays in env)."""
+          import json, os, sys, time, urllib.error, urllib.parse, urllib.request
+
+          file_path, assets_url = sys.argv[1], sys.argv[2]
+          token = os.environ.get("GH_TOKEN", "")
+          name = os.path.basename(file_path)
+          size = os.path.getsize(file_path)
+          url = assets_url + "?name=" + urllib.parse.quote(name)
+          last = None
+          for attempt in range(1, 5):
+              try:
+                  with open(file_path, "rb") as fh:
+                      req = urllib.request.Request(url, data=fh, method="POST", headers={
+                          "Authorization": "Bearer " + token,
+                          "Content-Type": "application/octet-stream",
+                          "Content-Length": str(size),
+                          "Accept": "application/vnd.github+json",
+                          "User-Agent": "savesync-archive-workflow",
+                      })
+                      with urllib.request.urlopen(req, timeout=3600) as resp:
+                          a = json.loads(resp.read().decode("utf-8"))
+                  if a.get("name") != name or a.get("size") != size:
+                      raise RuntimeError("uploaded asset mismatch: name=%r size=%r (want %r, %d bytes)" % (
+                          a.get("name"), a.get("size"), name, size))
+                  if a.get("state") != "uploaded":
+                      raise RuntimeError("uploaded asset state=%r" % (a.get("state"),))
+                  print("uploaded %s: id=%s size=%s state=%s digest=%s" % (
+                      name, a.get("id"), a.get("size"), a.get("state"), a.get("digest")))
+                  sys.exit(0)
+              except Exception as e:
+                  last = e
+                  print("upload attempt %d/4 for %s failed: %s" % (attempt, name, e), file=sys.stderr)
+                  time.sleep(3 * attempt)
+          print("upload FAILED for %s: %s" % (name, last), file=sys.stderr)
+          sys.exit(1)
+          UPLOAD_EOF
+          chmod +x "$RUNNER_TEMP/savesync-upload-asset.py"
 
           # ---- export validated values to later steps ----
           {
@@ -474,12 +518,13 @@ jobs:
           echo "packaging OK in ${PKG_SECONDS}s: $expected_parts part(s), total $archive_size bytes"
 
       # ---------------------------------------------------------------------
-      # 3) Generate release notes, create a DRAFT release at TARGET_SHA,
-      #    upload all assets, verify them against SHA256SUMS, publish the
-      #    release (tag -> TARGET_SHA), verify tag/release state. Any failure
-      #    or interruption runs the cleanup trap: delete release + dangling tag.
+      # 3) Generate release notes; create tag ref at target_sha; create a DRAFT
+      #    release via REST (capture id); upload all assets by release id;
+      #    verify them against SHA256SUMS; publish the draft; verify tag/release
+      #    state. Any failure or interruption runs the cleanup trap: delete the
+      #    release (by id / tag) + the tag (only if it points at target_sha).
       # ---------------------------------------------------------------------
-      - name: Publish release (draft -> upload -> verify -> publish)
+      - name: Publish release (tag -> draft -> upload -> verify -> publish)
         shell: bash
         run: |
           set -euo pipefail
@@ -606,54 +651,112 @@ jobs:
           echo "---- release notes preview (first 40 lines) ----"
           sed -n '1,40p' "$NOTES"
 
-          # ---- create DRAFT release targeting C; arm cleanup BEFORE the first remote write ----
+          # ---- arm cleanup BEFORE the first remote write ----
           RELEASE_ARMED=1
           export RELEASE_ARMED
           echo "RELEASE_ARMED=1" >> "$GITHUB_ENV"
-          echo "Creating DRAFT release '$TAG_NAME' -> target $TARGET_SHA ..."
-          gh release create "$TAG_NAME" --repo "$REPO" --target "$TARGET_SHA" --title "SaveSync Archive $TAG_NAME" --notes-file "$NOTES" --draft
 
-          release_id="$(gh api --paginate --slurp "repos/$REPO/releases?per_page=100" | python3 -c '
+          # ---- 1) create the tag ref at C explicitly ----
+          # A draft release whose tag does not exist yet is stored by GitHub as an "untagged-..." draft and
+          # cannot be resolved by tag name. Creating the tag ref first makes every later step deterministic:
+          # the tag is visible at C for the few minutes the release is being assembled and is removed by the
+          # cleanup trap on any failure.
+          echo "Creating tag refs/tags/$TAG_NAME -> $TARGET_SHA ..."
+          gh api --method POST "repos/$REPO/git/refs" -f ref="refs/tags/$TAG_NAME" -f sha="$TARGET_SHA" > "$OUT_DIR/tag-create.json"
+          python3 - "$OUT_DIR/tag-create.json" "$TAG_NAME" "$TARGET_SHA" <<'PY'
           import json, sys
-          pages = json.load(sys.stdin)
-          def walk(x):
-              if isinstance(x, dict):
-                  if "tag_name" in x and "id" in x:
-                      yield x
-                  else:
-                      for v in x.values():
-                          yield from walk(v)
-              elif isinstance(x, list):
-                  for v in x:
-                      yield from walk(v)
-          m = [r for r in walk(pages) if r.get("tag_name") == sys.argv[1]]
-          m.sort(key=lambda r: r.get("created_at", ""))
-          print(m[-1]["id"] if m else "")
-          ' "$TAG_NAME")"
-          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not resolve draft release id for $TAG_NAME"; exit 1; }
-          echo "draft release id=$release_id"
-          echo "RELEASE_ID=$release_id" >> "$GITHUB_ENV"
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          tag, target = sys.argv[2], sys.argv[3]
+          ok = r.get("ref") == "refs/tags/" + tag and (r.get("object") or {}).get("sha") == target
+          if not ok:
+              print("TAG CREATE VERIFY FAILED: " + json.dumps(r)[:600], file=sys.stderr)
+              sys.exit(1)
+          print("tag created OK: refs/tags/%s -> %s" % (tag, target))
+          PY
 
-          # ---- upload all parts + SHA256SUMS.txt ----
+          # ---- 2) create a DRAFT release via REST and capture its id from the response ----
+          python3 - "$NOTES" "$TAG_NAME" "$TARGET_SHA" "$OUT_DIR/release-create.json" <<'PY'
+          import json, sys
+          notes_path, tag, target, out_path = sys.argv[1:5]
+          body = open(notes_path, encoding="utf-8").read()
+          json.dump({"tag_name": tag, "target_commitish": target, "name": "SaveSync Archive " + tag,
+                     "body": body, "draft": True, "prerelease": False},
+                    open(out_path, "w", encoding="utf-8"), ensure_ascii=False)
+          PY
+          echo "Creating DRAFT release for $TAG_NAME -> $TARGET_SHA ..."
+          gh api --method POST "repos/$REPO/releases" --input "$OUT_DIR/release-create.json" > "$OUT_DIR/release-created.json"
+          python3 - "$OUT_DIR/release-created.json" "$TAG_NAME" "$TARGET_SHA" "$OUT_DIR/release-id.txt" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          tag, target, id_path = sys.argv[2], sys.argv[3], sys.argv[4]
+          errs = []
+          if r.get("tag_name") != tag: errs.append("tag_name=%r (want %r)" % (r.get("tag_name"), tag))
+          if r.get("draft") is not True: errs.append("draft=%r" % (r.get("draft"),))
+          if not isinstance(r.get("id"), int): errs.append("id=%r" % (r.get("id"),))
+          if errs:
+              print("DRAFT RELEASE CREATE VERIFY FAILED: " + "; ".join(errs) + " :: " + json.dumps(r)[:600], file=sys.stderr)
+              sys.exit(1)
+          tc = r.get("target_commitish")
+          if tc not in (target, None, ""):
+              print("::warning::draft release target_commitish=%r (tag ref already verified at %s)" % (tc, target))
+          open(id_path, "w").write(str(r["id"]))
+          print("draft release created: id=%s tag_name=%s draft=%s html_url=%s" % (r["id"], r.get("tag_name"), r.get("draft"), r.get("html_url")))
+          PY
+          release_id="$(cat "$OUT_DIR/release-id.txt")"
+          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not obtain draft release id for $TAG_NAME"; exit 1; }
+          RELEASE_ID="$release_id"
+          export RELEASE_ID
+          echo "RELEASE_ID=$release_id" >> "$GITHUB_ENV"
+          echo "draft release id=$release_id"
+
+          # ---- 3) upload all parts + SHA256SUMS.txt through the uploads API (by release id, streamed from disk) ----
           assets=( "$OUT_DIR/${ARCHIVE_SEQ}"-part-*.zip "$OUT_DIR/${ARCHIVE_SEQ}-SHA256SUMS.txt" )
           [ "${#assets[@]}" -eq $(( PART_COUNT + 1 )) ] || { echo "::error::local asset count ${#assets[@]} != PART_COUNT+1 ($(( PART_COUNT + 1 )))"; exit 1; }
-          echo "Uploading ${#assets[@]} assets to draft release '$TAG_NAME' (id=$release_id) ..."
+          UPLOAD_BASE="${SAVESYNC_UPLOAD_BASE_URL:-https://uploads.github.com}"
+          UPLOAD_URL="$UPLOAD_BASE/repos/$REPO/releases/$release_id/assets"
+          echo "Uploading ${#assets[@]} assets to draft release id=$release_id ('$TAG_NAME') ..."
           UP_T0=$(date +%s)
-          gh release upload "$TAG_NAME" "${assets[@]}" --repo "$REPO"
+          for f in "${assets[@]}"; do
+            python3 "$RUNNER_TEMP/savesync-upload-asset.py" "$f" "$UPLOAD_URL"
+          done
           UP_SECONDS=$(( $(date +%s) - UP_T0 ))
           export UP_SECONDS
+          echo "upload finished in ${UP_SECONDS}s"
 
-          # ---- verify every uploaded asset (name, size, state, sha256 digest when API provides it) ----
+          # ---- 4) verify every uploaded asset (name, size, state, sha256 digest) BEFORE publishing ----
           gh api --paginate --slurp "repos/$REPO/releases/$release_id/assets?per_page=100" > "$OUT_DIR/assets-before-publish.json"
           echo "Verifying uploaded assets against SHA256SUMS ..."
           python3 "$RUNNER_TEMP/savesync-verify-assets.py" "$OUT_DIR" "$ARCHIVE_SEQ" "$release_id" "$OUT_DIR/assets-before-publish.json"
 
-          # ---- publish the release: this creates the tag at C ----
+          # ---- 5) publish the draft release (the tag already points at C) ----
           echo "Publishing release id=$release_id (draft -> published) ..."
-          gh api --method PATCH "repos/$REPO/releases/$release_id" -F draft=false >/dev/null
+          gh api --method PATCH "repos/$REPO/releases/$release_id" -F draft=false > "$OUT_DIR/release-published.json"
+          python3 - "$OUT_DIR/release-published.json" "$TAG_NAME" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          if r.get("draft") is not False or r.get("tag_name") != sys.argv[2] or r.get("id") is None:
+              print("PUBLISH VERIFY FAILED: " + json.dumps(r)[:500], file=sys.stderr)
+              sys.exit(1)
+          print("release published: id=%s draft=%s tag=%s" % (r.get("id"), r.get("draft"), r.get("tag_name")))
+          PY
 
           # ---- verify final release state, assets and tag target ----
           gh api "repos/$REPO/releases/tags/$TAG_NAME" > "$OUT_DIR/final-release.json"
+          python3 - "$OUT_DIR/final-release.json" "$TAG_NAME" "$TARGET_SHA" "$release_id" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          tag, target, rid = sys.argv[2], sys.argv[3], int(sys.argv[4])
+          errs = []
+          if r.get("draft") is not False: errs.append("draft=%r" % (r.get("draft"),))
+          if r.get("tag_name") != tag: errs.append("tag_name=%r" % (r.get("tag_name"),))
+          if r.get("id") != rid: errs.append("id=%r (want %s)" % (r.get("id"), rid))
+          if r.get("prerelease") is not False: errs.append("prerelease=%r" % (r.get("prerelease"),))
+          if errs:
+              print("FINAL RELEASE VERIFY FAILED: " + "; ".join(errs), file=sys.stderr)
+              sys.exit(1)
+          print("final release state OK: id=%s draft=%s tag=%s target_commitish=%r html_url=%s" % (
+              r.get("id"), r.get("draft"), r.get("tag_name"), r.get("target_commitish"), r.get("html_url")))
+          PY
           gh api --paginate --slurp "repos/$REPO/releases/$release_id/assets?per_page=100" > "$OUT_DIR/assets-after-publish.json"
           python3 "$RUNNER_TEMP/savesync-verify-assets.py" "$OUT_DIR" "$ARCHIVE_SEQ" "$release_id" "$OUT_DIR/assets-after-publish.json"
           tag_sha="$(git ls-remote origin "refs/tags/$TAG_NAME" "refs/tags/$TAG_NAME^{}" | tail -1 | awk '{print $1}')"
